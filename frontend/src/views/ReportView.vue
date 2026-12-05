@@ -24,7 +24,7 @@
               </div>
             </div>
             <div class="mt-3 text-center text-xs text-white/40">
-              {{ record.questions.length }} 题 · {{ record.duration }}
+              {{ questionCount }} 题 · {{ record.duration }}
             </div>
             <div v-if="evalLoading" class="mt-2 text-center text-xs text-white/50">AI 评估生成中…</div>
             <div v-else-if="evalError" class="mt-2 text-center text-xs text-red-400">
@@ -41,28 +41,67 @@
       </MenuItem>
 
       <MenuItem size="large" title="逐题复盘" icon="≡">
-        <div
-          v-for="(q, i) in record.questions"
-          :key="q.id"
-          class="mb-3 rounded-lg border border-white/10 bg-white/[0.04] p-3 last:mb-0"
-        >
-          <div class="flex items-start gap-2">
-            <span class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#79d9ff]/15 text-[11px] font-bold text-[#79d9ff]">
-              {{ i + 1 }}
-            </span>
-            <div class="min-w-0 flex-1 text-sm leading-relaxed text-white">{{ q.question }}</div>
-            <span class="shrink-0 text-sm font-bold text-[#79d9ff]">{{ q.score }}</span>
-          </div>
+        <div class="mb-3 flex justify-end">
+          <button
+            class="text-xs text-white/50 underline transition-colors hover:text-white"
+            :disabled="regenLoading"
+            @click="regenReviews"
+          >
+            {{ regenLoading ? "重新评估中…" : "重新生成逐题复盘" }}
+          </button>
+        </div>
 
-          <div class="mt-2 pl-8">
-            <p class="line-clamp-2 text-xs text-white/60">{{ q.comment }}</p>
-            <p class="mt-1.5 border-l-2 border-[#79d9ff] pl-2 text-xs leading-relaxed text-white/80">
-              建议：{{ q.suggest }}
-            </p>
+        <div v-if="evalQuestions.length" class="space-y-3">
+          <div
+            v-for="(q, i) in evalQuestions"
+            :key="'e' + i"
+            class="rounded-lg border border-white/10 bg-white/[0.04] p-3"
+          >
+            <div class="flex items-start gap-2">
+              <span class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#79d9ff]/15 text-[11px] font-bold text-[#79d9ff]">
+                {{ i + 1 }}
+              </span>
+              <div class="min-w-0 flex-1 text-sm leading-relaxed text-white">{{ q.question }}</div>
+              <span class="shrink-0 text-sm font-bold text-[#79d9ff]">{{ q.score }}</span>
+            </div>
+            <div class="mt-2 space-y-1.5 pl-8">
+              <p v-if="q.quote" class="border-l-2 border-white/25 pl-2 text-xs leading-relaxed text-white/70">
+                原话：{{ q.quote }}
+              </p>
+              <p v-if="q.comment" class="text-xs leading-relaxed text-white/60">{{ q.comment }}</p>
+              <p v-if="q.suggestion" class="border-l-2 border-[#79d9ff] pl-2 text-xs leading-relaxed text-white/80">
+                建议：{{ q.suggestion }}
+              </p>
+            </div>
           </div>
         </div>
 
-        <p v-if="!record.questions.length" class="py-10 text-center text-sm text-white/40">本场没有逐题记录</p>
+        <template v-else>
+          <div
+            v-for="(q, i) in record.questions"
+            :key="q.id"
+            class="mb-3 rounded-lg border border-white/10 bg-white/[0.04] p-3 last:mb-0"
+          >
+            <div class="flex items-start gap-2">
+              <span class="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#79d9ff]/15 text-[11px] font-bold text-[#79d9ff]">
+                {{ i + 1 }}
+              </span>
+              <div class="min-w-0 flex-1 text-sm leading-relaxed text-white">{{ q.question }}</div>
+              <span class="shrink-0 text-sm font-bold text-[#79d9ff]">{{ q.score }}</span>
+            </div>
+
+            <div class="mt-2 pl-8">
+              <p class="line-clamp-2 text-xs text-white/60">{{ q.comment }}</p>
+              <p class="mt-1.5 border-l-2 border-[#79d9ff] pl-2 text-xs leading-relaxed text-white/80">
+                建议：{{ q.suggest }}
+              </p>
+            </div>
+          </div>
+
+          <p v-if="!record.questions.length" class="py-10 text-center text-sm text-white/40">
+            本场没有逐题记录，可点右上角「重新生成逐题复盘」
+          </p>
+        </template>
       </MenuItem>
 
       <MenuItem v-if="highlights.length" size="small" title="亮点" icon="✓">
@@ -119,24 +158,84 @@ import { useRoute, useRouter } from "vue-router";
 import PageShell from "../components/ui/PageShell.vue";
 import MenuItem from "../components/settings/MenuItem.vue";
 import RadarChart from "../components/ui/RadarChart.vue";
+import { jobs } from "../data/mock";
+import { findInterviewer } from "../data/interviewers";
 import { store } from "../store/appStore";
 import { fetchEvaluation, runEvaluation, type EvaluationResult } from "../api/evaluation";
+import { fetchSessionDetail } from "../api/chat";
+import type { InterviewRecord } from "../data/mock";
 
 const route = useRoute();
 const router = useRouter();
 
-const record = computed(() => store.records.find((r) => String(r.id) === String(route.params.id)));
+/** 后端场次（记录页 id 形如 s-12）在本地 store.records 里没有条目，按 ?sid= 拉详情兜底 */
+const remoteRecord = ref<InterviewRecord | null>(null);
+/** 后端场次没有逐题明细，题数用详情里的玩家发言条数还原 */
+const remoteQuestionCount = ref(0);
 
-// ?sid= 是后端场次 id（本地 record.id 与它是两套号，评估按 sid 查）
+const record = computed(
+  () => store.records.find((r) => String(r.id) === String(route.params.id)) ?? remoteRecord.value,
+);
+
+/** ?noeval=1：作答不足 3 轮的场次，报告页不跑 AI 评估，分数保持 0 */
+const skipEval = computed(() => route.query.noeval === "1");
+
+/** ?sid= 是后端场次 id（本地 record.id 与它是两套号，评估按 sid 查） */
 const sid = computed(() => {
   const raw = route.query.sid;
   const n = typeof raw === "string" ? Number(raw) : NaN;
   return Number.isInteger(n) && n > 0 ? n : null;
 });
 
+/**
+ * 本地没有这条记录（历史后端场次）时，用后端详情拼一份只读记录：
+ * 逐题明细没有，模板会显示「本场没有逐题记录」，分数/维度仍走评估。
+ */
+async function loadRemoteRecord() {
+  const id = sid.value;
+  if (id === null || record.value) return;
+  try {
+    const detail = await fetchSessionDetail(id);
+    // 玩家发言条数 = 实际作答轮次（剧本/自由都按 role=user 记账）
+    remoteQuestionCount.value = detail.messages.filter((m) => m.role === "user").length;
+    remoteRecord.value = {
+      id: `s-${id}`,
+      // 报告头部按场次真实字段还原：岗位显示中文名、面试官显示姓名，而不是库里的 code
+      jobName: jobs.find((j) => j.id === detail.jobCode)?.name ?? detail.title,
+      personaName: findInterviewer(detail.interviewerCode)?.name ?? detail.interviewerCode ?? "-",
+      date: "-",
+      duration: "-",
+      score: detail.score ?? 0,
+      dimensions: [],
+      questions: [],
+      advice: [],
+    };
+  } catch (e) {
+    console.warn("[report] 拉取场次详情失败", e);
+  }
+}
+
 const evaluation = ref<EvaluationResult | null>(null);
 const evalLoading = ref(false);
 const evalError = ref("");
+/** AI 评估里的逐题复盘；为空时退回本地存档的逐题明细 */
+const evalQuestions = computed(() => evaluation.value?.questions ?? []);
+const regenLoading = ref(false);
+
+/** 重新跑一次评估，补齐「原话摘录 + 单题建议」（issue #6） */
+async function regenReviews() {
+  const id = sid.value;
+  if (id === null || regenLoading.value) return;
+  regenLoading.value = true;
+  evalError.value = "";
+  try {
+    evaluation.value = await runEvaluation(id);
+  } catch (e) {
+    evalError.value = e instanceof Error ? e.message : "评估失败";
+  } finally {
+    regenLoading.value = false;
+  }
+}
 
 /**
  * 拉评估：有就直接显示，404（还没评估过）就自动跑一次。
@@ -145,7 +244,7 @@ const evalError = ref("");
  */
 async function loadEvaluation() {
   const id = sid.value;
-  if (id === null) return;
+  if (id === null || skipEval.value) return;
   evalLoading.value = true;
   evalError.value = "";
   try {
@@ -159,11 +258,18 @@ async function loadEvaluation() {
   }
 }
 
-onMounted(loadEvaluation);
+onMounted(async () => {
+  await loadRemoteRecord();
+  await loadEvaluation();
+});
 
 // ── 以下是「评估优先、本地兜底」：有评估用评估，没有完全退回读 store.records 的旧行为 ──
 
 const score = computed(() => evaluation.value?.overallScore ?? record.value?.score ?? 0);
+/** 本地存档有逐题明细；后端场次按详情里的玩家发言数还原题数 */
+const questionCount = computed(
+  () => (record.value?.questions.length ?? 0) || remoteQuestionCount.value,
+);
 
 const radarLabels = computed(() => {
   const ev = evaluation.value;
